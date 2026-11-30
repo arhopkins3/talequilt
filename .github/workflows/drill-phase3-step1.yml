@@ -13,29 +13,66 @@ permissions:
 
 jobs:
   token-without-environment:
-    # Attempt A: what a job with no `environment:` line can present to Entra. It asks GitHub for the OpenID Connect
+    # Attempt A1: what a job with no `environment:` line can present to Entra. It asks GitHub for the OpenID Connect
     # token the production deploy identity would have to accept and prints the claims Entra matches against the
-    # federated credential: `sub` says only the repository and the pull request, with no `environment` claim, so it
-    # cannot match the credential's subject, which names the production environment. The token itself is not
-    # printed, only two of its claims.
-    name: "A: the token a job without the environment can present"
+    # federated credential: `sub` names only the repository and the pull request, with no `environment` claim, so
+    # it cannot match the credential's subject, which names the production environment. The token itself is not
+    # printed, only two of its claims. This shows why the refusal happens; A2 below shows the refusal itself.
+    name: "A1: the token a job without the environment can present"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Request the token and show its subject
         run: |
-          token="$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -r .value)"
-          payload="$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true)"
-          sub="$(printf '%s' "$payload" | jq -r .sub)"
-          env_claim="$(printf '%s' "$payload" | jq -r '.environment // "none"')"
+          set -euo pipefail
+          token="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -er .value)"
+          [ -n "$token" ] || { echo "::error::No token returned"; exit 1; }
+          payload="$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+')"
+          case $(( ${#payload} % 4 )) in 2) payload="${payload}==";; 3) payload="${payload}=";; esac
+          claims="$(printf '%s' "$payload" | base64 -d)"
+          sub="$(printf '%s' "$claims" | jq -er '.sub | strings')"
+          env_claim="$(printf '%s' "$claims" | jq -r '.environment // "none"')"
           echo "sub=$sub"
           echo "environment claim=$env_claim"
           {
-            echo "### Attempt A"
+            echo "### Attempt A1"
             echo "A job without an \`environment:\` line presents \`sub\` = \`$sub\` and environment claim = \`$env_claim\`."
-            echo "The production deploy identity's federated credential accepts only \`repo:arhopkins3/talequilt:environment:production\`, so Entra refuses this token (AADSTS700213)."
+            echo "The production deploy identity's federated credential accepts only \`repo:arhopkins3/talequilt:environment:production\`, which this subject is not."
           } >> "$GITHUB_STEP_SUMMARY"
-          case "$sub" in *environment:production*) echo "::error::The token claims the production environment from outside it; the drill found a hole"; exit 1;; esac
+          case "$sub" in
+            repo:arhopkins3/talequilt:pull_request|repo:arhopkins3/talequilt:ref:refs/heads/*) echo "Subject is the repository and the branch or pull request, as expected";;
+            *) echo "::error::Unexpected subject '$sub'"; exit 1;;
+          esac
+          case "$env_claim" in none) ;; *) echo "::error::The token carries an environment claim ($env_claim) from a job that declared none; the drill found a hole"; exit 1;; esac
+
+  sign-in-without-environment:
+    # Attempt A2: present the production deploy identity's client id to Entra from a job with no `environment:` line.
+    # Expected: Entra refuses the token exchange (AADSTS700213, no matching federated identity record) and this job
+    # passes only because the sign-in failed. It needs the production identity's ids, which live in the production
+    # GitHub environment and are not readable from here; Alex copies them into three repository variables
+    # (DRILL_AZURE_CLIENT_ID, DRILL_AZURE_TENANT_ID, DRILL_AZURE_SUBSCRIPTION_ID) for the drill and deletes them
+    # afterwards. They identify the identity and are not secrets. Until they exist the job is skipped.
+    name: "A2: sign in as production without the environment"
+    if: vars.DRILL_AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - id: login
+        continue-on-error: true
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.DRILL_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.DRILL_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.DRILL_AZURE_SUBSCRIPTION_ID }}
+      - name: The sign-in must have been refused
+        run: |
+          if [ "${{ steps.login.outcome }}" = "success" ]; then
+            echo "::error::Signed in as the production identity without the production environment; the drill found a hole"
+            exit 1
+          fi
+          echo "Entra refused the sign-in from a job without the production environment, as expected (see the login step's log for the AADSTS code)."
+          echo "### Attempt A2" >> "$GITHUB_STEP_SUMMARY"
+          echo "Entra refused the production identity's sign-in from a job without the production environment (login step outcome: ${{ steps.login.outcome }})." >> "$GITHUB_STEP_SUMMARY"
 
   production-from-branch:
     # Attempt B: declare the production environment from a branch that is not main. Expected: the job never starts,
