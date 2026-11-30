@@ -39,8 +39,10 @@ jobs:
             echo "A job without an \`environment:\` line presents \`sub\` = \`$sub\` and environment claim = \`$env_claim\`."
             echo "The production deploy identity's federated credential accepts only \`repo:arhopkins3/talequilt:environment:production\`, which this subject is not."
           } >> "$GITHUB_STEP_SUMMARY"
+          # GitHub writes the owner and repository ids into the subject (repo:owner@id/name@id:...), so match on the
+          # names with the ids allowed after them.
           case "$sub" in
-            repo:arhopkins3/talequilt:pull_request|repo:arhopkins3/talequilt:ref:refs/heads/*) echo "Subject is the repository and the branch or pull request, as expected";;
+            repo:arhopkins3*/talequilt*:pull_request|repo:arhopkins3*/talequilt*:ref:refs/heads/*) echo "Subject is the repository and the branch or pull request, as expected";;
             *) echo "::error::Unexpected subject '$sub'"; exit 1;;
           esac
           case "$env_claim" in none) ;; *) echo "::error::The token carries an environment claim ($env_claim) from a job that declared none; the drill found a hole"; exit 1;; esac
