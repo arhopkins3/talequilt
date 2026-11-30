@@ -15,7 +15,7 @@ public sealed class TaleQuiltDbContext(DbContextOptions<TaleQuiltDbContext> opti
         {
             book.ToTable("Books");
             book.HasKey(b => b.Id);
-            book.Property(b => b.Title).HasMaxLength(Book.TitleMaxLength).IsRequired();
+            book.Property(b => b.Title).HasColumnName("Name").HasMaxLength(Book.TitleMaxLength).IsRequired();
             book.Property(b => b.CreatedAt).IsRequired();
         });
     }
