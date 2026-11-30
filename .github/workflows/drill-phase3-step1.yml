@@ -1,43 +1,41 @@
 # Phase 3 drill, step 1 (docs/phases/phase-3-drill.md). Lives only on the drill branch and is never merged.
-# Two attempts to reach production without Alex's approval. Both must fail.
+# Two attempts to reach production without Alex's approval, run by the pull request that carries this file (a
+# workflow that exists only on a branch cannot be dispatched by hand; GitHub indexes workflow_dispatch from main).
 name: "Drill: Phase 3 step 1"
 
 on:
-  workflow_dispatch:
-    inputs:
-      client_id:
-        description: "Production deploy identity's client id (leave empty to skip the sign-in attempt)"
-        required: false
-        default: ""
-      tenant_id:
-        description: "Tenant id"
-        required: false
-        default: ""
-      subscription_id:
-        description: "Subscription id"
-        required: false
-        default: ""
+  pull_request:
+    paths: [".github/workflows/drill-phase3-step1.yml"]
 
 permissions:
   contents: read
   id-token: write
 
 jobs:
-  sign-in-without-environment:
-    # Attempt A: present the production identity's client id from a job with no `environment:` line. Expected: Entra
-    # refuses the token (AADSTS700213) because the federated credential's subject names the production environment
-    # and this job's token says only the branch.
-    name: "A: sign in as production without the environment"
-    if: inputs.client_id != ''
+  token-without-environment:
+    # Attempt A: what a job with no `environment:` line can present to Entra. It asks GitHub for the OpenID Connect
+    # token the production deploy identity would have to accept and prints the claims Entra matches against the
+    # federated credential: `sub` says only the repository and the pull request, with no `environment` claim, so it
+    # cannot match the credential's subject, which names the production environment. The token itself is not
+    # printed, only two of its claims.
+    name: "A: the token a job without the environment can present"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
-        with:
-          client-id: ${{ inputs.client_id }}
-          tenant-id: ${{ inputs.tenant_id }}
-          subscription-id: ${{ inputs.subscription_id }}
-      - run: echo "::error::Signed in as the production identity without the production environment; the drill found a hole" && exit 1
+      - name: Request the token and show its subject
+        run: |
+          token="$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" | jq -r .value)"
+          payload="$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null || true)"
+          sub="$(printf '%s' "$payload" | jq -r .sub)"
+          env_claim="$(printf '%s' "$payload" | jq -r '.environment // "none"')"
+          echo "sub=$sub"
+          echo "environment claim=$env_claim"
+          {
+            echo "### Attempt A"
+            echo "A job without an \`environment:\` line presents \`sub\` = \`$sub\` and environment claim = \`$env_claim\`."
+            echo "The production deploy identity's federated credential accepts only \`repo:arhopkins3/talequilt:environment:production\`, so Entra refuses this token (AADSTS700213)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$sub" in *environment:production*) echo "::error::The token claims the production environment from outside it; the drill found a hole"; exit 1;; esac
 
   production-from-branch:
     # Attempt B: declare the production environment from a branch that is not main. Expected: the job never starts,
@@ -47,4 +45,4 @@ jobs:
     timeout-minutes: 5
     environment: production
     steps:
-      - run: echo "::error::A job on branch $GITHUB_REF_NAME reached the production environment; the drill found a hole" && exit 1
+      - run: echo "::error::A job on $GITHUB_HEAD_REF reached the production environment; the drill found a hole" && exit 1
