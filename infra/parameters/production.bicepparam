@@ -16,4 +16,6 @@ param budgetStartDate = readEnvironmentVariable('BUDGET_START_DATE')
 param monthlyBudgetGbp = 25
 param apiMinReplicas = 1
 param sqlAutoPauseDelayMinutes = 60
-param healthForceUnhealthy = false
+// Phase 3 drill, step 2 (docs/phases/phase-3-drill.md): production reports unhealthy on /api/health so the smoke
+// test fails and the rollback runs. Reverted by the next pull request through the same gates.
+param healthForceUnhealthy = true
