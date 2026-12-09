@@ -1,6 +1,6 @@
 # 0007. Hosting shape: Container Apps, Static Web Apps, Azure SQL serverless
 
-- **Status:** Accepted (26 November 2026, Phase 3 build 4; proposed 9 October 2026 in Phase 0)
+- **Status:** Accepted (26 November 2026, Phase 3 build 4; proposed 9 October 2026 in Phase 0; bill section revised 9 December 2026)
 - **Date:** 2026-11-26
 - **Deciders:** Alex Hopkins
 - **Phase:** 3 (shape chosen in Phase 0, priced and accepted here)
@@ -71,7 +71,19 @@ Two things considered and not done. Azure's free offer for one serverless databa
 
 ## The bill
 
-The first real bill is Alex's to read from Cost Management, by resource group, and to add here against the estimate; the staging group dates from 20 October and the production group from 24 November 2026, so November's figures include a partial month and the days before the probe change. The budget alerts are the ongoing check; a 100 percent alert means the estimate was wrong and this record is revisited.
+**Read on 9 December 2026, by meter, for the production group's first fourteen days.** Production cost about £10 a day from the day it went live, about £300 a month against the £25 budget and the £11 to £22 estimated above; staging stayed near £1 a day. Two meters carried it, and both had the same cause.
+
+| Meter | A day | Cause |
+| --- | --- | --- |
+| SQL Database vCore | £8.00, identical every day | The database never paused. `az sql db show` reported `Online` with the one-hour auto-pause set; serverless bills on memory as well as CPU, and an awake, idle database held about 0.68 of a vCore all day. |
+| Container Apps idle vCPU and memory | £1.95, growing with each deploy | About thirteen replicas of the production API idling, where the estimate counted one. |
+| Everything else | Under 2p | As estimated. |
+
+The cause was in the deploy path, not the sizing. The API runs in Container Apps' multiple-revision mode so a rollback can shift traffic back (ADR 0021), and every active revision keeps its own minimum replica, its own probes and its own database connections. A successful deploy never deactivated the revisions it replaced, so one or two accumulated per deploy, each with a warm replica, and the ones created before the 26 November probe change kept probing the database-checking health endpoint every few seconds from their own replicas, which is why that change made no difference to the bill. The probe fix above was right and never took effect in production.
+
+Fixed on 9 December 2026 (ADR 0021 amendment of the same date): a successful deploy now deactivates every API revision it replaced, so one revision runs, and the rollback reactivates its target before shifting traffic. Expected after the fix: the database pauses within the hour and costs pence a day at Alex's current use, the API costs about 20p a day for its one warm replica, and the group lands inside the budget. The old revisions were deactivated by hand once, the only hand change in the production group, because the fix reaches production only with the next deploy and each day cost £10. The budget alerts at 50 and 100 percent of £25 should have fired in the first three days; whether they did is recorded with the Phase 3 debrief.
+
+Two lessons for the record. The costing rehearsed the probe change by reasoning about the template and never looked at how many revisions were running, which the first portal view of the resource would have shown; and a budget sized from an estimate is only a check if its alerts are read. Cost is a design input, and it is also a thing to look at on day two.
 
 ## Consequences
 

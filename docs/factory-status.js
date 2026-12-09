@@ -2,7 +2,7 @@
 // Status vocabulary: done | active | manual | planned. Planned items carry the phase that builds them.
 // Update this file in the same pull request as the change it describes.
 window.FACTORY = {
-  asOf: "8 December 2026, Phase 3 drill steps 1, 3, 4, 5 and 6 run (results in docs/phases/phase-3-drill.md); step 2 with Alex, then the debrief",
+  asOf: "9 December 2026, first production bill read: revision leak fixed in the deploy path (ADR 0007, ADR 0021); drill step 2 and the debrief next",
   phases: [
   { n: 0, title: "Foundations", status: "done", exit: "A one-line change reaches main only through a reviewed pull request" },
   { n: 1, title: "Skeleton and CI", status: "done", exit: "A pull request with a failing test or lint error cannot merge" },
