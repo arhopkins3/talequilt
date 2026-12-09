@@ -297,6 +297,30 @@ jobs:
             echo "attempt $i: HTTP ${code:-none}"; sleep 10
           done
           echo "::error::The web front door did not redirect anonymous visitors to sign-in"; exit 1
+      - name: Deactivate the API revisions this deploy replaced
+        # The API keeps several revisions active so traffic can be shifted back (ADR 0021), and every active
+        # revision keeps its own warm replicas (apiMinReplicas applies to each), its own probes and its own
+        # database connections. Left alone they accumulate one or two per deploy: the first production bill showed
+        # thirteen replicas idling and a database that never paused because old revisions still probed the
+        # database-checking health endpoint (ADR 0007, "The bill"). Once this deploy has passed its checks, only
+        # the new revision stays active; a later rollback reactivates its target first.
+        id: prune
+        env:
+          REVISION: ${{ steps.rollout.outputs.revision }}
+        run: |
+          # The listing is captured in a plain assignment so that a failed CLI call fails this step, rather than
+          # reading as "nothing to prune" and leaving the old revisions running.
+          listing="$(az containerapp revision list --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "[?properties.active && name!='${REVISION}'].name" -o tsv)"
+          pruned=0
+          while IFS= read -r r; do
+            [ -n "$r" ] || continue
+            az containerapp revision deactivate --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$r" -o none
+            echo "deactivated $r"
+            pruned=$((pruned + 1))
+          done <<< "$listing"
+          echo "pruned=${pruned}" >> "$GITHUB_OUTPUT"
+          echo "${pruned} replaced revision(s) deactivated; ${REVISION} is the only active revision"
       - name: Summary
         run: |
           {
@@ -306,11 +330,15 @@ jobs:
             echo "- API: https://${{ steps.deploy.outputs.apiFqdn }} (IP allow-list, ADR 0008); smoke test passed"
             echo "- Web: https://${{ steps.deploy.outputs.webDefaultHostname }} (invited users only); front door locked"
             echo "- SQL: ${{ steps.deploy.outputs.sqlServerFqdn }} / ${{ steps.deploy.outputs.sqlDatabaseName }}, migrated"
+            echo "- Revisions: ${{ steps.prune.outputs.pruned }} replaced revision(s) deactivated; one active"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Roll back (runs only when a step after the rollout failed)
-        # Traffic returns to the revision that was serving before this run, in seconds, as ADR 0021 decided. Both
-        # apps are then returned to their previous images so the template, the newest revision and the traffic all
-        # agree again, and the failed revision is deactivated so it costs nothing. The database stays as the
+        # Traffic returns to the revision that was serving before this run, as ADR 0021 decided. That revision was
+        # the only active one when this run started (see the prune step), so it is still active unless the Bicep
+        # step of this run replaced it; it is reactivated if need be and given up to two minutes to report healthy
+        # before traffic moves, which makes a rollback a minute rather than seconds when a reactivation is needed.
+        # Both apps are then returned to their previous images so the template, the newest revision and the traffic
+        # all agree again, and the failed revision is deactivated so it costs nothing. The database stays as the
         # migration left it: the expand-first rule is what makes that safe. The run stays red.
         if: failure() && steps.rollout.outcome == 'success' && steps.rollout.outputs.previous_revision != ''
         env:
@@ -318,6 +346,28 @@ jobs:
           PREVIOUS_REVISION: ${{ steps.rollout.outputs.previous_revision }}
         run: |
           echo "::warning::Rolling ${API_APP} back to revision ${PREVIOUS_REVISION}"
+          active="$(az containerapp revision show --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$PREVIOUS_REVISION" --query properties.active -o tsv)"
+          if [ "$active" != "true" ]; then
+            az containerapp revision activate --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$PREVIOUS_REVISION" -o none
+            ready=false
+            for i in $(seq 1 24); do
+              state="$(az containerapp revision show --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$PREVIOUS_REVISION" --query "{h:properties.healthState,r:properties.runningState}" -o json)"
+              if echo "$state" | grep -q '"h": "Healthy"'; then echo "Revision ${PREVIOUS_REVISION} reactivated and healthy"; ready=true; break; fi
+              echo "waiting for ${PREVIOUS_REVISION}: $state"; sleep 5
+            done
+            if [ "$ready" != "true" ]; then
+              # Shifting all traffic to a revision that is not serving would make things worse than leaving it on
+              # the one that failed its checks. Traffic stays where it is and the run says so; this is the case
+              # that needs a person.
+              {
+                echo "## ${ENVIRONMENT_NAME}: rollback needs a person"
+                echo
+                echo "- Revision \`${REVISION}\` failed its checks, and the rollback target \`${PREVIOUS_REVISION}\` did not report healthy within two minutes of reactivation; traffic was left on \`${REVISION}\`."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Rollback target ${PREVIOUS_REVISION} did not become healthy; traffic left on ${REVISION}"
+              exit 1
+            fi
+          fi
           az containerapp ingress traffic set --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" \
             --revision-weight "${PREVIOUS_REVISION}=100" -o none
           echo "Traffic is on ${PREVIOUS_REVISION}"
