@@ -308,15 +308,19 @@ jobs:
         env:
           REVISION: ${{ steps.rollout.outputs.revision }}
         run: |
-          mapfile -t stale < <(az containerapp revision list --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" \
-            --query "[?properties.active && name!='${REVISION}'].name" -o tsv)
-          for r in "${stale[@]}"; do
+          # The listing is captured in a plain assignment so that a failed CLI call fails this step, rather than
+          # reading as "nothing to prune" and leaving the old revisions running.
+          listing="$(az containerapp revision list --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "[?properties.active && name!='${REVISION}'].name" -o tsv)"
+          pruned=0
+          while IFS= read -r r; do
             [ -n "$r" ] || continue
             az containerapp revision deactivate --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$r" -o none
             echo "deactivated $r"
-          done
-          echo "pruned=${#stale[@]}" >> "$GITHUB_OUTPUT"
-          echo "${#stale[@]} replaced revision(s) deactivated; ${REVISION} is the only active revision"
+            pruned=$((pruned + 1))
+          done <<< "$listing"
+          echo "pruned=${pruned}" >> "$GITHUB_OUTPUT"
+          echo "${pruned} replaced revision(s) deactivated; ${REVISION} is the only active revision"
       - name: Summary
         run: |
           {
@@ -345,11 +349,24 @@ jobs:
           active="$(az containerapp revision show --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$PREVIOUS_REVISION" --query properties.active -o tsv)"
           if [ "$active" != "true" ]; then
             az containerapp revision activate --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$PREVIOUS_REVISION" -o none
+            ready=false
             for i in $(seq 1 24); do
               state="$(az containerapp revision show --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" --revision "$PREVIOUS_REVISION" --query "{h:properties.healthState,r:properties.runningState}" -o json)"
-              if echo "$state" | grep -q '"h": "Healthy"'; then echo "Revision ${PREVIOUS_REVISION} reactivated and healthy"; break; fi
+              if echo "$state" | grep -q '"h": "Healthy"'; then echo "Revision ${PREVIOUS_REVISION} reactivated and healthy"; ready=true; break; fi
               echo "waiting for ${PREVIOUS_REVISION}: $state"; sleep 5
             done
+            if [ "$ready" != "true" ]; then
+              # Shifting all traffic to a revision that is not serving would make things worse than leaving it on
+              # the one that failed its checks. Traffic stays where it is and the run says so; this is the case
+              # that needs a person.
+              {
+                echo "## ${ENVIRONMENT_NAME}: rollback needs a person"
+                echo
+                echo "- Revision \`${REVISION}\` failed its checks, and the rollback target \`${PREVIOUS_REVISION}\` did not report healthy within two minutes of reactivation; traffic was left on \`${REVISION}\`."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Rollback target ${PREVIOUS_REVISION} did not become healthy; traffic left on ${REVISION}"
+              exit 1
+            fi
           fi
           az containerapp ingress traffic set --name "$API_APP" --resource-group "$AZURE_RESOURCE_GROUP" \
             --revision-weight "${PREVIOUS_REVISION}=100" -o none
